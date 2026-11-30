@@ -80,11 +80,17 @@ def review_counts(
     provider: str | None = None,
     media_type: MediaTypeEnum | None = None,
     source: ReviewSourceFilter = "all",
+    search: str | None = None,
     db: Session = Depends(get_db),
 ):
     """Contadores por tarefa e por item para sidebar, aba e filtros."""
     return review_service.counts(
-        db, user_id, provider=provider, media_type=media_type, source=source
+        db,
+        user_id,
+        provider=provider,
+        media_type=media_type,
+        source=source,
+        search=search,
     )
 
 

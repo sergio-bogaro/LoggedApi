@@ -5186,6 +5186,75 @@ class LibrarySyncTests(unittest.TestCase):
         self.assertEqual(count_response.status_code, 200, count_response.text)
         self.assertEqual(count_response.json()["pendingTasks"], 3)
 
+        search_items = self.client.get(
+            f"/api/review/items?user_id={user_id}&state=pending&search=Anime"
+        )
+        self.assertEqual(search_items.status_code, 200, search_items.text)
+        self.assertEqual(search_items.json()["total"], 2)
+
+        search_counts = self.client.get(
+            f"/api/review/counts?user_id={user_id}&search=Anime"
+        )
+        self.assertEqual(search_counts.status_code, 200, search_counts.text)
+        scoped = search_counts.json()
+        self.assertEqual(scoped["pending"], 2)
+        self.assertEqual(scoped["ready"], 1)
+        self.assertEqual(scoped["needsValidation"], 1)
+        self.assertEqual(scoped["manualJobs"], 0)
+        self.assertEqual(scoped["pendingTasks"], 2)
+
+    def test_review_keys_and_counts_use_ref_candidate(self) -> None:
+        import json
+        from datetime import datetime
+
+        from database import SessionLocal
+        from models.enums import MediaStatusEnum, MediaTypeEnum
+        from models.library_sync import LibrarySyncSuggestion
+
+        user_id = self._user()
+        db = SessionLocal()
+        try:
+            suggestion = LibrarySyncSuggestion(
+                user_id=user_id,
+                provider="anilist",
+                source_id=f"anilist-refs-{uuid.uuid4().hex}",
+                media_type=MediaTypeEnum.ANIME,
+                title="Ref Candidate Anime",
+                source_status="CURRENT",
+                action="in_progress",
+                target_status=MediaStatusEnum.IN_PROGRESS,
+                review_state="pending",
+                source_refs_json=json.dumps({"anilistId": "987654"}),
+                sync_run_at=datetime(2026, 1, 1),
+            )
+            db.add(suggestion)
+            db.commit()
+            suggestion_id = suggestion.id
+        finally:
+            db.close()
+
+        keys = self.client.get(
+            f"/api/review/keys?user_id={user_id}&state=pending&source=sync"
+        )
+        self.assertEqual(keys.status_code, 200, keys.text)
+        self.assertIn(f"sync:{suggestion_id}", keys.json())
+
+        items = self.client.get(
+            f"/api/review/items?user_id={user_id}&state=pending"
+            "&source=sync&match=ready"
+        )
+        self.assertEqual(items.status_code, 200, items.text)
+        self.assertEqual(items.json()["total"], 1)
+        self.assertEqual(items.json()["items"][0]["match"], "ready")
+
+        counts = self.client.get(
+            f"/api/review/counts?user_id={user_id}&source=sync"
+        )
+        self.assertEqual(counts.status_code, 200, counts.text)
+        body = counts.json()
+        self.assertEqual(body["ready"], 1)
+        self.assertEqual(body["noMatch"], 0)
+
     def test_review_api_patch_and_state(self) -> None:
         import json
         from datetime import datetime

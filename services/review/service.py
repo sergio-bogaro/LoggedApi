@@ -9,7 +9,7 @@ atual dos jobs manuais e do sync.
 from datetime import datetime
 from typing import Literal, cast
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, case, func, not_, or_, select
 from sqlalchemy.orm import Session
 
 from models.enums import MediaTypeEnum
@@ -296,12 +296,30 @@ def _manual_match_conditions(match: str) -> list:
     return []
 
 
+def _sync_ref_value(key: str):
+    """Extrai um id de `source_refs_json` sem quebrar com JSON inválido."""
+    refs = LibrarySyncSuggestion.source_refs_json
+    return case(
+        (func.json_valid(refs) == 1, func.json_extract(refs, f"$.{key}")),
+        else_=None,
+    )
+
+
+def _sync_has_candidate():
+    """Candidato salvo ou derivado dos refs usados por `candidate_for_suggestion`."""
+    conditions = [LibrarySyncSuggestion.candidate_json.is_not(None)]
+    for key in ("tmdbId", "anilistId", "openlibraryId"):
+        value = _sync_ref_value(key)
+        conditions.append(and_(value.is_not(None), value != ""))
+    return or_(*conditions)
+
+
 def _sync_match_conditions(match: str) -> list:
     if match == "already_in_library":
         return [LibrarySyncSuggestion.media_id.is_not(None)]
     if match == "ready":
         return [
-            LibrarySyncSuggestion.candidate_json.is_not(None),
+            _sync_has_candidate(),
             or_(
                 LibrarySyncSuggestion.error.is_(None),
                 LibrarySyncSuggestion.error == "",
@@ -309,12 +327,12 @@ def _sync_match_conditions(match: str) -> list:
         ]
     if match == "needs_validation":
         return [
-            LibrarySyncSuggestion.candidate_json.is_not(None),
+            _sync_has_candidate(),
             LibrarySyncSuggestion.error.is_not(None),
             LibrarySyncSuggestion.error != "",
         ]
     if match == "no_match":
-        return [LibrarySyncSuggestion.candidate_json.is_(None)]
+        return [not_(_sync_has_candidate())]
     return []
 
 
@@ -358,6 +376,7 @@ def _manual_jobs_count(
     user_id: int,
     provider: str | None,
     media_type: MediaTypeEnum | None,
+    search: str | None = None,
 ) -> int:
     conditions = [
         ImportJob.user_id == user_id,
@@ -369,6 +388,8 @@ def _manual_jobs_count(
         conditions.append(ImportJob.provider == provider)
     if media_type is not None:
         conditions.append(ImportJobItem.media_type == media_type)
+    if search:
+        conditions.append(ImportJobItem.title.ilike(f"%{search}%"))
     return (
         db.execute(
             select(func.count(func.distinct(ImportJob.id)))
@@ -391,11 +412,12 @@ class ReviewService:
         provider: str | None = None,
         media_type: MediaTypeEnum | None = None,
         source: ReviewSourceFilter = "all",
+        search: str | None = None,
     ) -> ReviewCounts:
         include_manual = source in ("manual", "all")
         include_sync = source in ("sync", "all")
-        manual_base = _manual_base(user_id, provider, media_type, None)
-        sync_base = _sync_base(user_id, provider, media_type, None)
+        manual_base = _manual_base(user_id, provider, media_type, search)
+        sync_base = _sync_base(user_id, provider, media_type, search)
 
         state_counts: dict[str, int] = {}
         for state in ("pending", "approved", "dismissed", "failed"):
@@ -428,7 +450,7 @@ class ReviewService:
             match_counts[match] = total
 
         manual_jobs = (
-            _manual_jobs_count(db, user_id, provider, media_type)
+            _manual_jobs_count(db, user_id, provider, media_type, search)
             if include_manual
             else 0
         )
@@ -519,7 +541,12 @@ class ReviewService:
         )
         page_items = items[start : start + page]
         counts = self.counts(
-            db, user_id, provider=provider, media_type=media_type, source=source
+            db,
+            user_id,
+            provider=provider,
+            media_type=media_type,
+            source=source,
+            search=search,
         )
         return ReviewItemsResponse(
             items=page_items,
@@ -575,13 +602,17 @@ class ReviewService:
                 conditions += _sync_state_conditions(state)
             if match != "all":
                 conditions += _sync_match_conditions(match)
-            conditions.append(LibrarySyncSuggestion.candidate_json.is_not(None))
+            # O candidato também pode vir de `source_refs_json`; espelha a UI.
             rows = (
-                db.execute(select(LibrarySyncSuggestion.id).where(*conditions))
+                db.execute(select(LibrarySyncSuggestion).where(*conditions))
                 .scalars()
                 .all()
             )
-            keys.extend(sync_key(suggestion_id) for suggestion_id in rows)
+            keys.extend(
+                sync_key(suggestion.id)
+                for suggestion in rows
+                if candidate_for_suggestion(suggestion) is not None
+            )
 
         return keys
 
